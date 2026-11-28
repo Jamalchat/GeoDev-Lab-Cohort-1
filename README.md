@@ -883,7 +883,7 @@ your-repository/
 
 ```
 
-## Week 11 & Month 3 CRS & Spatial Operations 
+## Week 11  CRS Reprojections & Spatial Operations 
 
 
 # Practical Guide
