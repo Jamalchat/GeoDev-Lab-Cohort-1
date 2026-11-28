@@ -883,3 +883,172 @@ your-repository/
 
 ```
 
+## Week 11 & Month 3 CRS & Spatial Operations 
+
+
+# Practical Guide
+
+This guide provides a comprehensive technical breakdown of **Week 11 (Coordinate Reference Systems and Spatial Operations)** in Month 3 of the GeoDev Lab Cohort 1 program. Week 11 builds directly upon Week 10's GeoPandas data structures by introducing spatial projections, geometric transformations, vector overlay analysis, proximity calculations, and geometry validation.
+
+---
+
+## 1. Overview & Workflow Objectives
+
+* **Core Goal**: Perform programmatic spatial operations on vector datasets in Python—managing Coordinate Reference Systems (CRS), reprojecting vector geometry, generating distance buffers, executing spatial joins, calculating nearest neighbors, conducting polygon overlays, clipping, dissolving, and fixing invalid geometries.
+* **Key Paradigm**: Moving from unprojected geographic coordinates (degrees) to projected local coordinates (meters) ensures that spatial metrics like area, perimeter, buffer radius, and proximity distances reflect real-world physical measurements.
+* **Directory Structure**: All scripts, outputs, and documentation for this module reside in `month-03/week-11/` within your existing GitHub repository from Months 1 and 2.
+
+---
+
+## 2. Theoretical Concepts & Core Syntax
+
+### A. CRS Definition vs. Reprojection: `set_crs` vs. `to_crs`
+
+Understanding the distinction between defining a CRS label and reprojecting coordinate values is essential for accurate spatial analysis.
+
+| Function | When to Use | Mechanism / Action | Common Pitfall |
+| :--- | :--- | :--- | :--- |
+| **`set_crs()`** | When a layer has **no CRS metadata** assigned, but the original metadata indicates what it should be. | Attaches or updates the CRS metadata label without modifying the underlying coordinate numbers. | Using `set_crs()` on a layer with degree coordinates (`EPSG:4326`) to force `EPSG:32631` keeps numbers like `3.89°` intact but forces Python to interpret them as `3.89 meters`, shifting features into the ocean. |
+| **`to_crs()`** | Whenever converting existing features from one coordinate system to another (e.g., degrees to meters). | Mathematically transforms every coordinate pair `(X, Y)` into the target projected coordinate space. | Forgetting to reproject before distance-based buffering or area calculations leads to invalid unit computations. |
+
+#### Code Implementation (`set_vs_to.py`):
+```python
+import geopandas as gpd
+
+# Correct usage 1: Setting missing CRS metadata
+raw_layer = gpd.read_file("data/raw/unlabeled_layer.gpkg")
+if raw_layer.crs is None:
+    raw_layer = raw_layer.set_crs("EPSG:4326")
+
+# Correct usage 2: Reprojecting degrees (EPSG:4326) into meters (UTM Zone 31N)
+wards_utm = raw_layer.to_crs("EPSG:32631")
+print(f"Reprojected CRS: {wards_utm.crs}")
+```
+
+---
+
+### B. Geometric Area & Length Measurements (`.area`)
+
+* **Why `.area` fails in `EPSG:4326`**: Geographic coordinate systems store coordinates as angular positions (latitude and longitude in degrees). Because the meridians converge toward the poles, 1 degree of longitude varies in ground distance depending on latitude (~111 km at the equator to 0 km at the poles). Consequently, computing `.area` on an `EPSG:4326` layer yields "square degrees"—a unit with variable physical dimensions across space—triggering a GeoPandas warning.
+* **Correct Area Calculation**: Always reproject vector layers to a local Projected Coordinate System (PCS), such as UTM Zone 31N (`EPSG:32631`), where units are measured in meters.
+
+```python
+# Reproject to local UTM zone and calculate square kilometers
+wards_utm = wards.to_crs(epsg=32631)
+wards_utm["area_sqkm"] = wards_utm.geometry.area / 1e6
+```
+
+---
+
+### C. Spatial Buffering & Overlay Analysis (`.buffer` & `gpd.overlay`)
+
+* **Spatial Buffering**: GeoPandas `.buffer(distance)` expands point, line, or polygon geometries outwards using the active CRS units.
+  * In `EPSG:4326`, running `.buffer(2000)` creates a 2,000-degree circle (wrapping around Earth multiple times).
+  * In `EPSG:32631`, running `.buffer(2000)` creates a true 2,000-meter (2 km) physical buffer.
+* **Coverage Gap Analysis**: Combining buffering with polygon overlays identifies areas outside facility coverage.
+
+```python
+# Create 2 km buffers around health facilities
+facilities_utm = facilities.to_crs(epsg=32631)
+facility_buffers = facilities_utm.buffer(2000)
+
+# Dissolve buffers into a single coverage polygon
+combined_coverage = gpd.GeoDataFrame(geometry=facility_buffers).dissolve()
+
+# Spatial difference to find unserved ward areas
+unserved_areas = gpd.overlay(wards_utm, combined_coverage, how="difference")
+```
+
+---
+
+### D. Spatial Joins & Aggregation (`sjoin` & `sjoin_nearest`)
+
+#### 1. Point-in-Polygon Spatial Join (`sjoin`)
+Spatial joins merge attributes based on spatial relationships (`within`, `intersects`, `contains`).
+
+```python
+# Join health facility points to ward polygons
+facility_wards = gpd.sjoin(facilities_utm, wards_utm, how="inner", predicate="within")
+```
+* **Handling Unmatched Facilities**: An inner join drops facility points that fall outside all ward polygons or sit precisely on a boundary line (e.g., counting 39 out of 41 total facilities).
+
+#### 2. Resolving Missing Zero-Count Groups in `groupby().size()`
+Grouping joined facility points by `ward_name` omits wards that contain zero facilities. To ensure all wards are represented in the final summary:
+
+```python
+# Count facilities per ward
+counts = facility_wards.groupby("ward_name").size().reset_index(name="facility_count")
+
+# Left-merge back onto the original ward layer and fill missing values
+wards_summary = wards_utm.merge(counts, on="ward_name", how="left")
+wards_summary["facility_count"] = wards_summary["facility_count"].fillna(0).astype(int)
+```
+
+#### 3. Proximity Analysis (`sjoin_nearest`)
+Finds the nearest right-layer feature for every left-layer feature.
+
+```python
+# Calculate distance from ward centroids to nearest facility
+ward_centroids = wards_utm.copy()
+ward_centroids["geometry"] = ward_centroids.geometry.centroid
+
+nearest_facilities = gpd.sjoin_nearest(
+    ward_centroids, 
+    facilities_utm, 
+    how="left", 
+    distance_col="distance_meters"
+)
+```
+* **Tied Distances & Duplicates**: If two health facilities are located at the exact same shortest distance to a ward centroid, `sjoin_nearest` returns a row for each tied facility, resulting in more output rows than input centroids.
+
+---
+
+### E. Clipping, Dissolving & Fixing Invalid Geometries
+
+#### 1. Clipping & Dissolving Vector Layers
+* **`gpd.clip(gdf, mask)`**: Cuts features down to a target spatial boundary.
+* **`gdf.dissolve(by="district")`**: Merges internal polygon boundaries sharing common attribute values.
+
+#### 2. Geometry Validation & Repair (`fix_geometry.py`)
+Invalid geometries (self-intersecting polygons, bowtie shapes) cause spatial joins and overlay operations to fail.
+
+```python
+# Inspect geometry validity
+invalid_mask = ~gdf.is_valid
+print(f"Invalid geometries found: {invalid_mask.sum()}")
+
+# Repair invalid geometries using make_valid() or buffer(0)
+gdf["geometry"] = gdf.geometry.make_valid()
+# Alternative fix: gdf["geometry"] = gdf.geometry.buffer(0)
+```
+
+---
+
+## 3. Directory Layout & File Checklist
+
+Your Week 11 repository structure should follow this organization:
+
+```text
+your-repository/
+├── README.md                          # Updated with Month 3 heading & Week 11 line
+├── data/
+│   ├── raw/
+│   └── processed/
+│       └── health_coverage.gpkg       # Processed GeoPackage layer output
+└── month-03/
+    └── week-11/
+        ├── area_wrong_and_right.py    # Guided script 1: EPSG:4326 vs projected area calculation
+        ├── set_vs_to.py               # Guided script 2: Demonstrating set_crs vs to_crs
+        ├── one_point.py               # Guided script 3: Point distance calculation
+        ├── spatial_ops.py             # Guided script 4: Spatial join & point-in-polygon counting
+        ├── coverage_gap.py            # Guided script 5: Buffer & overlay difference analysis
+        ├── nearest.py                 # Guided script 6: Nearest neighbor analysis via sjoin_nearest
+        ├── clip_dissolve.py           # Guided script 7: Layer clipping & attribute dissolving
+        ├── fix_geometry.py            # Guided script 8: Detecting & repairing invalid polygons
+        ├── my_crs.py                  # Challenge script 1: Personal layer reprojection & area
+        ├── my_count.py                # Challenge script 2: Personal layer spatial join & zero-fill merge
+        ├── my_reach.py                # Challenge script 3: Personal layer buffering & gap analysis
+        ├── my_validity.py             # Challenge script 4: Personal layer geometry cleanup
+        ├── coverage_map.png           # Exported output map image
+        └── README.md                  # Week 11 reflection, EPSG choice, and method limitations
+
